@@ -1319,6 +1319,46 @@ img, video, iframe, canvas {
   font-size: 1.1rem;
 }
 
+/* Reuse registered member profile photos in attendance views */
+.attendance-member-cell {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 190px;
+}
+.attendance-member-avatar {
+  width: 42px;
+  height: 42px;
+  flex: 0 0 42px;
+  border-radius: 50%;
+  object-fit: cover;
+  border: 2px solid #dbeafe;
+  background: #eaf0fb;
+}
+.attendance-member-avatar-placeholder {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #1d4ed8;
+  font-weight: 800;
+  font-size: .95rem;
+}
+.member-preview-heading {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.member-preview-photo {
+  width: 76px;
+  height: 76px;
+  flex: 0 0 76px;
+  border-radius: 50%;
+  object-fit: cover;
+  border: 3px solid #dbeafe;
+  background: #eaf0fb;
+}
+
 </style>
 </head>
 <body>
@@ -1737,7 +1777,10 @@ img, video, iframe, canvas {
               <div id="memberAttendanceResult" class="muted">Enter your church serial number or phone number to search.</div>
 
               <div id="memberPreviewCard" class="member-card hidden" style="margin-top:12px;">
-                <h4 id="previewFullName">N/A</h4>
+                <div class="member-preview-heading">
+                  <img id="previewProfilePhoto" class="member-preview-photo" alt="Member profile photo" />
+                  <h4 id="previewFullName">N/A</h4>
+                </div>
                 <p class="muted">Church Serial: <span id="previewMemberNumber">N/A</span></p>
                 <p class="muted">Phone: <span id="previewPhone">N/A</span></p>
                 <p class="muted">Gender: <span id="previewGender">N/A</span></p>
@@ -1762,7 +1805,7 @@ img, video, iframe, canvas {
             </div>
             <div class="table-wrap">
               <table>
-                <thead><tr><th>Name</th><th>Church Serial</th><th>Class</th><th>Status</th><th>Marked At</th></tr></thead>
+                <thead><tr><th>Member</th><th>Church Serial</th><th>Class</th><th>Status</th><th>Marked At</th></tr></thead>
                 <tbody id="publicAttendanceTable"><tr><td colspan="5">Loading attendance register...</td></tr></tbody>
               </table>
             </div>
@@ -1787,7 +1830,7 @@ img, video, iframe, canvas {
             <table>
               <thead>
                 <tr>
-                  <th>Name</th>
+                  <th>Member</th>
                   <th>Number</th>
                   <th>Class</th>
                   <th>Status</th>
@@ -2258,6 +2301,7 @@ img, video, iframe, canvas {
             full_name: member.fullName,
             member_number: member.memberNumber,
             member_class: member.memberClass,
+            profile_image_url: member.profileImageUrl || '',
             present: !!record?.present,
             marked_at: record?.markedAt || null
           };
@@ -2456,14 +2500,29 @@ img, video, iframe, canvas {
       });
     });
 
-    document.getElementById('switchAdminView').addEventListener('click', () => {
-      currentView = 'admin';
-      isAdminLoggedIn = false;
-      currentAdminProfile = null;
-      showAdminLoginOnly();
-      const passwordInput = document.getElementById('adminPassword');
-      if (passwordInput) { passwordInput.value = ''; passwordInput.focus(); }
-    });
+   
+document.getElementById('switchAdminView').addEventListener('click', async () => {
+
+  // If already authenticated, return directly to the dashboard.
+  if (isAdminLoggedIn && currentAdminProfile) {
+    currentView = 'admin';
+    await loadChurchData();
+    updateViewMode();
+    return;
+  }
+
+  // Otherwise, show the administrator login page.
+  currentView = 'admin';
+  showAdminLoginOnly();
+
+  const passwordInput = document.getElementById('adminPassword');
+
+  if (passwordInput) {
+    passwordInput.value = '';
+    passwordInput.focus();
+  }
+});
+
 
     if (churchSupabase) {
       churchSupabase.auth.onAuthStateChange((event) => {
@@ -2475,13 +2534,44 @@ img, video, iframe, canvas {
           passwordRecoveryMessage.textContent = 'Choose a new password for your administrator account.';
           return;
         }
-        if (event === 'INITIAL_SESSION' || event === 'SIGNED_IN') return;
-        if (event === 'SIGNED_OUT') {
-          isAdminLoggedIn = false;
-          currentAdminProfile = null;
-          currentView = 'member';
-          updateViewMode();
+       
+if (event === 'INITIAL_SESSION') {
+  // Restore the administrator dashboard when the page is refreshed.
+  setTimeout(async () => {
+    try {
+      const { data: sessionData } = await churchSupabase.auth.getSession();
+      const user = sessionData?.session?.user;
+
+      if (!user) {
+        currentView = 'member';
+        updateViewMode();
+        return;
+      }
+
+      const allowed = await verifyAdminSession(user);
+
+      if (allowed) {
+        currentView = 'admin';
+        await loadChurchData();
+        updateViewMode();
+
+        if (currentAdminProfile?.admin_level === 'main') {
+          await loadAdminApplications();
         }
+      } else {
+        currentView = 'member';
+        updateViewMode();
+      }
+    } catch (err) {
+      console.error('Could not restore administrator session:', err);
+    }
+  }, 0);
+
+  return;
+}
+
+if (event === 'SIGNED_IN') return;
+
       });
     }
 
@@ -3375,6 +3465,15 @@ function renderSearchResults() {
       // Attendance rows are loaded from Supabase; never synthesize local rows.
     }
 
+    function renderAttendanceMemberCell(fullName, photoUrl) {
+      const safeName = escapeHtml(fullName || 'Unknown member');
+      const initial = escapeHtml(String(fullName || '?').trim().charAt(0).toUpperCase());
+      const avatar = photoUrl
+        ? `<img class="attendance-member-avatar" src="${escapeHtml(photoUrl)}" alt="${safeName} profile photo" loading="lazy">`
+        : `<span class="attendance-member-avatar attendance-member-avatar-placeholder" aria-label="No profile photo">${initial}</span>`;
+      return `<div class="attendance-member-cell">${avatar}<strong>${safeName}</strong></div>`;
+    }
+
     function renderPublicAttendanceRegister() {
       const tbody = document.getElementById('publicAttendanceTable');
       if (!tbody) return;
@@ -3384,11 +3483,16 @@ function renderSearchResults() {
       }
       tbody.innerHTML = publicAttendanceRows.map(row => {
         const present = !!row.present;
+        const matchingMember = members.find(member =>
+          String(member.memberNumber || '').trim().toLowerCase() ===
+          String(row.member_number || '').trim().toLowerCase()
+        );
+        const photoUrl = row.profile_image_url || matchingMember?.profileImageUrl || '';
         const markedAt = row.marked_at
           ? new Date(row.marked_at).toLocaleTimeString('en-GH', { hour: '2-digit', minute: '2-digit', timeZone: 'Africa/Accra' })
           : '—';
         return `<tr>
-          <td>${escapeHtml(row.full_name || '')}</td>
+          <td>${renderAttendanceMemberCell(row.full_name, photoUrl)}</td>
           <td>${escapeHtml(row.member_number || '')}</td>
           <td>${escapeHtml(row.member_class || '')}</td>
           <td><span class="pill ${present ? 'present' : 'absent'}">${present ? 'Present' : 'Absent'}</span></td>
@@ -3425,7 +3529,7 @@ function renderSearchResults() {
       tbody.innerHTML = members.map(member => {
         const record = attendance.find(a => a.memberId === member.id);
         return `<tr>
-          <td>${member.fullName}</td><td>${member.memberNumber}</td><td>${member.memberClass}</td>
+          <td>${renderAttendanceMemberCell(member.fullName, member.profileImageUrl)}</td><td>${escapeHtml(member.memberNumber)}</td><td>${escapeHtml(member.memberClass)}</td>
           <td><span class="pill ${record?.present ? 'present' : 'absent'}">${record?.present ? 'Present' : 'Absent'}</span></td>
           <td><button class="btn ${record?.present ? 'btn-light' : 'btn-success'}" onclick="toggleAttendance('${member.id}')">${record?.present ? 'Undo' : 'Mark Present'}</button></td>
         </tr>`;
@@ -3605,6 +3709,7 @@ document.getElementById('closeAttendanceBtn').addEventListener('click', async ()
   const confirmBtn = document.getElementById('confirmMemberAttendanceBtn');
   if (confirmBtn) { confirmBtn.disabled = false; confirmBtn.textContent = 'Confirm Attendance'; }
   document.getElementById('memberPreviewCard').classList.add('hidden');
+  document.getElementById('previewProfilePhoto').removeAttribute('src');
   document.getElementById('previewFullName').textContent = 'N/A';
   document.getElementById('previewMemberNumber').textContent = 'N/A';
   document.getElementById('previewPhone').textContent = 'N/A';
@@ -3619,6 +3724,9 @@ function showMemberPreview(member) {
 
   selectedAttendanceMemberId = member.id;
   document.getElementById('memberPreviewCard').classList.remove('hidden');
+  const previewPhoto = document.getElementById('previewProfilePhoto');
+  if (member.profileImageUrl) previewPhoto.src = member.profileImageUrl;
+  else previewPhoto.removeAttribute('src');
   document.getElementById('previewFullName').textContent = member.fullName || 'N/A';
   document.getElementById('previewMemberNumber').textContent = member.memberNumber || 'N/A';
   document.getElementById('previewPhone').textContent = member.phone || 'N/A';
@@ -3678,7 +3786,10 @@ document.getElementById('memberMarkAttendanceBtn').addEventListener('click', asy
     );
     document.getElementById('previewPhone').textContent =
       data.phone || data.fullPhone || matchedDirectoryMember?.phone || 'N/A';
-    document.getElementById('previewGender').textContent = data.gender || 'N/A';
+    const previewPhoto = document.getElementById('previewProfilePhoto');
+    if (matchedDirectoryMember?.profileImageUrl) previewPhoto.src = matchedDirectoryMember.profileImageUrl;
+    else previewPhoto.removeAttribute('src');
+    document.getElementById('previewGender').textContent = data.gender || matchedDirectoryMember?.gender || 'N/A';
     document.getElementById('previewClass').textContent = data.memberClass || 'N/A';
     document.getElementById('previewDob').textContent = data.dob || 'N/A';
     const confirmBtn = document.getElementById('confirmMemberAttendanceBtn');
