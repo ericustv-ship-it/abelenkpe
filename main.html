@@ -1426,6 +1426,7 @@ img, video, iframe, canvas {
       <div class="brand">Church <span>Attendance</span></div>
       <button class="nav-btn" data-section="dashboard" data-role="admin">Admin Dashboard</button>
       <button class="nav-btn" data-section="member-registration" data-role="admin">Member Registration</button>
+      <button class="nav-btn" data-section="baptismal-group" data-role="admin">Baptismal Group</button>
       <button class="nav-btn" data-section="attendance" data-role="admin">Attendance Control</button>
       <button class="nav-btn" data-section="absentees" data-role="admin">Absentees</button>
       <button class="nav-btn" data-section="absentee-history" data-role="admin">Absentee History</button>
@@ -2277,6 +2278,34 @@ img, video, iframe, canvas {
           </div>
         </div>
       </section>
+
+      <section class="section" id="baptismal-group">
+        <div class="section-heading">
+          <h2>Baptismal Group</h2>
+          <p class="muted">Members assigned to the Baptismal Class are managed separately from the regular member list.</p>
+        </div>
+        <div class="stats">
+          <div class="card stat-card"><h3>Baptismal Members</h3><div class="value" id="baptismalTotal">0</div></div>
+          <div class="card stat-card"><h3>Male</h3><div class="value" id="baptismalMales">0</div></div>
+          <div class="card stat-card"><h3>Female</h3><div class="value" id="baptismalFemales">0</div></div>
+        </div>
+        <div class="card">
+          <h3>Move a Main Member into Baptismal Class</h3>
+          <p class="muted">Choose a registered member below. Their previous Sabbath School class will be saved so it can be restored if they return to the main members group.</p>
+          <div class="field" style="max-width:520px;margin-top:12px;">
+            <label for="baptismalMoveMember">Select member</label>
+            <select id="baptismalMoveMember" style="width:100%;padding:11px;border:1px solid var(--border);border-radius:10px;">
+              <option value="">Select a member</option>
+            </select>
+          </div>
+          <button class="btn btn-primary" id="moveToBaptismalBtn" type="button" style="margin-top:12px;">Move to Baptismal Group</button>
+          <p id="baptismalMoveMessage" class="muted" aria-live="polite" style="margin-top:8px;"></p>
+        </div>
+        <div class="card">
+          <div class="toolbar"><h3>Baptismal Class Members</h3><button class="btn btn-light" type="button" id="refreshBaptismalBtn">Refresh</button></div>
+          <div id="baptismalMemberList" class="member-grid"><p class="muted">Loading Baptismal Class members...</p></div>
+        </div>
+      </section>
     </main>
   </div>
 
@@ -2367,6 +2396,7 @@ img, video, iframe, canvas {
         memberNumber: row.member_number || '',
         gender: row.gender || '',
         memberClass: row.member_class || '',
+        baptismalPreviousClass: row.baptismal_previous_class || '',
         dob: row.dob || '',
         phone: row.phone || '',
         note: row.note || '',
@@ -2605,7 +2635,7 @@ img, video, iframe, canvas {
     const CHURCH_LOGO = "sda logo.png";
 
     function goToSection(sectionId) {
-      const protectedSections = ["dashboard", "member-registration", "attendance", "absentees", "absentee-history", "member-status", "records", "finance", "admin-management"];
+      const protectedSections = ["dashboard", "member-registration", "baptismal-group", "attendance", "absentees", "absentee-history", "member-status", "records", "finance", "admin-management"];
       if (protectedSections.includes(sectionId) && !isAdminLoggedIn) {
         currentView = 'admin';
         showAdminLoginOnly();
@@ -2626,6 +2656,7 @@ img, video, iframe, canvas {
       if (targetSection) targetSection.classList.add('active');
       if (sectionId === 'absentee-history' && isAdminLoggedIn) loadAbsenteeHistory();
       if (sectionId === 'member-status' && isAdminLoggedIn) loadMemberStatusRecords();
+      if (sectionId === 'baptismal-group' && isAdminLoggedIn) renderBaptismalGroup();
 
       sidebar.classList.remove('show');
     }
@@ -3345,14 +3376,103 @@ if (event === 'SIGNED_IN') return;
       renderAttendance();
     }
 
+
+    function isBaptismalMember(member) {
+      return String(member?.memberClass || '').trim().toLowerCase() === 'baptismal';
+    }
+
+    async function renderBaptismalGroup() {
+      if (!isAdminLoggedIn) return;
+      const list = document.getElementById('baptismalMemberList');
+      const select = document.getElementById('baptismalMoveMember');
+      if (!list || !select) return;
+
+      const baptismalMembers = members.filter(isBaptismalMember)
+        .sort((a, b) => a.fullName.localeCompare(b.fullName));
+      const regularMembers = members.filter(member => !isBaptismalMember(member))
+        .sort((a, b) => a.fullName.localeCompare(b.fullName));
+
+      document.getElementById('baptismalTotal').textContent = baptismalMembers.length;
+      document.getElementById('baptismalMales').textContent =
+        baptismalMembers.filter(member => String(member.gender).toLowerCase() === 'male').length;
+      document.getElementById('baptismalFemales').textContent =
+        baptismalMembers.filter(member => String(member.gender).toLowerCase() === 'female').length;
+
+      select.innerHTML = '<option value="">Select a member</option>' +
+        regularMembers.map(member => `<option value="${escapeHtml(member.id)}">${escapeHtml(member.fullName)} (${escapeHtml(member.memberNumber || 'No. N/A')})</option>`).join('');
+
+      if (!baptismalMembers.length) {
+        list.innerHTML = '<p class="muted">No members have been moved into the Baptismal Group yet.</p>';
+      } else {
+        list.innerHTML = baptismalMembers.map(member => `
+          <div class="member-card">
+            <h4>${escapeHtml(member.fullName)}</h4>
+            <p class="muted">No: ${escapeHtml(member.memberNumber || 'N/A')}</p>
+            <p class="muted">Gender: ${escapeHtml(member.gender || 'N/A')}</p>
+            <p class="muted">Phone: ${escapeHtml(member.phone || 'N/A')}</p>
+            <p class="muted">Previous class: ${escapeHtml(member.baptismalPreviousClass || 'Not recorded')}</p>
+            <button class="btn btn-light" type="button" onclick="returnFromBaptismalGroup('${escapeHtml(member.id)}')">Return to Main Members</button>
+          </div>
+        `).join('');
+      }
+    }
+
+    window.moveToBaptismalGroup = async function() {
+      if (!isAdminLoggedIn) return alert('Administrator access required.');
+      const select = document.getElementById('baptismalMoveMember');
+      const id = select?.value;
+      if (!id) return alert('Please select a member first.');
+      const member = members.find(item => String(item.id) === String(id));
+      if (!member || isBaptismalMember(member)) return;
+      if (!confirm(`Move ${member.fullName} into the Baptismal Group?`)) return;
+
+      try {
+        const { error } = await churchSupabase.from('members').update({
+          baptismal_previous_class: member.memberClass || null,
+          member_class: 'BAPTISMAL'
+        }).eq('id', id);
+        if (error) throw error;
+        await loadChurchData();
+        renderBaptismalGroup();
+        document.getElementById('baptismalMoveMessage').textContent = `${member.fullName} was moved to the Baptismal Group.`;
+      } catch (err) {
+        alert('Could not move member: ' + err.message + '. Make sure the Baptismal Group database update has been applied.');
+      }
+    };
+
+    window.returnFromBaptismalGroup = async function(id) {
+      if (!isAdminLoggedIn) return alert('Administrator access required.');
+      const member = members.find(item => String(item.id) === String(id));
+      if (!member || !isBaptismalMember(member)) return;
+      if (!confirm(`Return ${member.fullName} to the main members group?`)) return;
+      try {
+        const { error } = await churchSupabase.from('members').update({
+          member_class: member.baptismalPreviousClass || 'UNASSIGNED',
+          baptismal_previous_class: null
+        }).eq('id', id);
+        if (error) throw error;
+        await loadChurchData();
+        renderBaptismalGroup();
+      } catch (err) {
+        alert('Could not return member: ' + err.message);
+      }
+    };
+
+    document.getElementById('moveToBaptismalBtn')?.addEventListener('click', moveToBaptismalGroup);
+    document.getElementById('refreshBaptismalBtn')?.addEventListener('click', async () => {
+      try { await loadChurchData(); renderBaptismalGroup(); }
+      catch (err) { alert('Could not refresh Baptismal Group: ' + err.message); }
+    });
+
     function renderMembers() {
       const wrap = document.getElementById('memberCards');
-      if (!members.length) {
+      const regularMembers = members.filter(member => !isBaptismalMember(member));
+      if (!regularMembers.length) {
         wrap.innerHTML = '<p class="muted">No members registered yet.</p>';
         return;
       }
 
-      wrap.innerHTML = members.map(member => `
+      wrap.innerHTML = regularMembers.map(member => `
         <div class="member-card">
           <div class="member-card-heading">
             ${member.profileImageUrl
