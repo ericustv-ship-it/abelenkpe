@@ -308,6 +308,10 @@
       return cleanText(member.note) === 'discussion leader';
     }
 
+    function isBaptismalMember(member) {
+      return cleanText(member.memberClass) === 'baptismal';
+    }
+
     function getGenderClass(gender) {
       const value = cleanText(gender);
       if (value === 'male') return 'male';
@@ -388,18 +392,41 @@
       // Members from ALL original Sabbath School classes are pooled together.
       // Discussion leaders remain fixed; ordinary members are reshuffled
       // across all leader groups whenever Generate is clicked.
-      const leaders = members
+      const baptismalMembers = members.filter(member => isBaptismalMember(member));
+      const regularMembers = members.filter(member => !isBaptismalMember(member));
+
+      const leaders = regularMembers
         .filter(member => isDiscussionLeader(member))
         .sort((a, b) => String(a.fullName || '').localeCompare(String(b.fullName || '')));
 
-      const ordinaryMembers = members.filter(member => !isDiscussionLeader(member));
+      const ordinaryMembers = regularMembers.filter(member => !isDiscussionLeader(member));
 
-      if (!leaders.length) {
+      if (!leaders.length && !baptismalMembers.length) {
         alert('No discussion leaders found. Set the Note field to DISCUSSION LEADER for each leader, then try again.');
         return;
       }
 
       const shuffledMembers = shuffleArray(ordinaryMembers);
+
+      const baptismalGroup = baptismalMembers.length ? [{
+        className: 'BAPTISMAL',
+        leaderClass: 'BAPTISMAL',
+        groupName: 'BAPTISMAL CLASS',
+        leaderId: null,
+        leaders: [],
+        members: baptismalMembers
+          .slice()
+          .sort((a, b) => String(a.fullName || '').localeCompare(String(b.fullName || '')))
+          .map(member => ({
+            id: member.id,
+            fullName: member.fullName,
+            memberNumber: member.memberNumber,
+            gender: member.gender,
+            phone: member.phone,
+            role: 'Member',
+            originalClass: member.memberClass || ''
+          }))
+      }] : [];
 
       const leaderGroups = leaders.map((leader, index) => ({
         className: `Sabbath School Group ${index + 1}`,
@@ -436,13 +463,13 @@
         });
       });
 
-      generatedClasses = leaderGroups.map(group => {
+      generatedClasses = [...baptismalGroup, ...leaderGroups.map(group => {
         const leader = group.members[0];
         const ordinary = group.members.slice(1).sort((a, b) =>
           String(a.fullName || '').localeCompare(String(b.fullName || ''))
         );
         return { ...group, members: [leader, ...ordinary] };
-      });
+      })];
 
       try {
         localStorage.setItem(getStorageKey(), JSON.stringify(generatedClasses));
@@ -457,7 +484,8 @@
       alert(
         `New Sabbath School groups generated successfully for ${getSelectedYear()}.\n` +
         `${leaders.length} discussion leader group(s) created.\n` +
-        `${ordinaryMembers.length} ordinary member(s) from all registered classes were reshuffled.\n` +
+        `${ordinaryMembers.length} ordinary member(s) from all regular classes were reshuffled.\n` +
+        `${baptismalMembers.length} Baptismal Class member(s) were kept together.\n` +
         `Discussion leaders remained fixed.`
       );
     }
@@ -524,15 +552,18 @@
         const groupMembers = Array.isArray(group.members) ? group.members : [];
         const registeredLeader = members.find(member => String(member.id) === String(group.leaderId));
         const leaderClass = registeredLeader ? getLeaderClass(registeredLeader) : (group.leaderClass || 'UNASSIGNED');
-        const groupLabel = `${leaderClass} - ${group.className || 'Sabbath School Group'} - ${(group.leaders || [])[0]?.fullName || 'Discussion Leader'}`;
+        const isBaptismalGroup = group.leaderClass === 'BAPTISMAL' || group.className === 'BAPTISMAL';
+        const groupLabel = isBaptismalGroup
+          ? 'BAPTISMAL CLASS'
+          : `${leaderClass} - ${group.className || 'Sabbath School Group'} - ${(group.leaders || [])[0]?.fullName || 'Discussion Leader'}`;
         const maleCount = groupMembers.filter(member => cleanText(member.gender) === 'male').length;
         const femaleCount = groupMembers.filter(member => cleanText(member.gender) === 'female').length;
 
         return `
           <div class="card">
             <h3>${escapeHtml(groupLabel)}</h3>
-            <span class="class-badge ${leaderClass === 'JUDAH' ? 'judah' : leaderClass === 'DAN' ? '' : 'unknown'}">${escapeHtml(leaderClass)} CLASS</span>
-            ${renderLeaderBox(group.leaders)}
+            <span class="class-badge ${isBaptismalGroup ? 'unknown' : leaderClass === 'JUDAH' ? 'judah' : leaderClass === 'DAN' ? '' : 'unknown'}">${escapeHtml(isBaptismalGroup ? 'BAPTISMAL' : leaderClass)} CLASS</span>
+            ${isBaptismalGroup ? '<div class="leader-box"><div class="leader-title">Baptismal Group</div><div class="leader-name">All Baptismal Class members are kept together in this group.</div></div>' : renderLeaderBox(group.leaders)}
 
             <p class="muted">
               Year: ${getSelectedYear()} |
