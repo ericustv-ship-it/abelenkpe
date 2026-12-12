@@ -2217,7 +2217,7 @@ img, video, iframe, canvas {
 
         <div class="card" style="margin-top:16px;">
           <div class="section-title">SMS Campaign History</div>
-          <p class="muted">Open the history to review each campaign, the number submitted, rejected count, credits used and recipient-level submission results. This history is currently saved in this browser.</p>
+          <p class="muted">Open the shared Supabase history to review campaigns, submitted and rejected counts, credits used, and recipient-level submission results.</p>
           <button type="button" class="btn btn-primary" id="openSmsHistoryBtn">View SMS History</button>
           <span class="muted" id="smsHistoryCount" style="margin-left:10px;">0 campaigns</span>
         </div>
@@ -2232,7 +2232,7 @@ img, video, iframe, canvas {
               </div>
               <button type="button" class="btn btn-secondary" data-close-sms-history>Close</button>
             </div>
-            <div id="smsLocalHistory"><p class="muted">No SMS submissions recorded on this browser yet.</p></div>
+            <div id="smsLocalHistory"><p class="muted">Loading SMS history from the church database…</p></div>
           </div>
         </div>
       </section>
@@ -2767,6 +2767,72 @@ if (event === 'SIGNED_IN') return;
       currentView = 'member';
       await loadChurchData();
       updateViewMode();
+    });
+
+    // Automatically sign out an administrator after 2 minutes without activity.
+    // Member/public views are not affected.
+    const ADMIN_IDLE_TIMEOUT_MS = 2 * 60 * 1000;
+    let adminLastActivityAt = Date.now();
+    let adminAutoLogoutInProgress = false;
+
+    function recordAdminActivity() {
+      adminLastActivityAt = Date.now();
+    }
+
+    async function enforceAdminIdleTimeout() {
+      if (!isAdminLoggedIn || !currentAdminProfile || adminAutoLogoutInProgress) return;
+
+      if (Date.now() - adminLastActivityAt < ADMIN_IDLE_TIMEOUT_MS) return;
+
+      adminAutoLogoutInProgress = true;
+      try {
+        const { error } = await churchSupabase.auth.signOut();
+        if (error) {
+          console.error('Automatic administrator logout failed:', error.message);
+          // Retry after the next activity/check rather than falsely showing a logged-out state.
+          adminLastActivityAt = Date.now();
+          return;
+        }
+
+        isAdminLoggedIn = false;
+        currentAdminProfile = null;
+        currentView = 'admin';
+        await loadChurchData();
+        updateViewMode();
+        alert('You have been logged out automatically because there was no activity for 2 minutes.');
+      } catch (err) {
+        console.error('Automatic administrator logout failed:', err);
+        adminLastActivityAt = Date.now();
+      } finally {
+        adminAutoLogoutInProgress = false;
+      }
+    }
+
+    // Count normal user interaction as activity. Throttle pointer movement to avoid
+    // continuously updating the timestamp while the mouse is moving.
+    let lastPointerActivityAt = 0;
+    ['click', 'keydown', 'touchstart', 'pointerdown', 'scroll'].forEach(eventName => {
+      document.addEventListener(eventName, recordAdminActivity, { passive: true });
+    });
+    document.addEventListener('mousemove', () => {
+      const now = Date.now();
+      if (now - lastPointerActivityAt >= 1000) {
+        lastPointerActivityAt = now;
+        recordAdminActivity();
+      }
+    }, { passive: true });
+
+    // Start the idle clock afresh when an administrator signs in.
+    if (churchSupabase) {
+      churchSupabase.auth.onAuthStateChange((event) => {
+        if (event === 'SIGNED_IN') recordAdminActivity();
+      });
+    }
+
+    // A periodic check also catches time spent with the browser tab in the background.
+    window.setInterval(enforceAdminIdleTimeout, 1000);
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) enforceAdminIdleTimeout();
     });
 
 
@@ -5406,7 +5472,6 @@ document.getElementById('uploadBulkBtn').addEventListener('click', async () => {
 
     // SMS Centre: the browser uses the existing Supabase session. The Edge
     // Function independently verifies the user and approved staff profile.
-    const SMS_LOCAL_HISTORY_KEY = 'abelenkpe_sms_recent_submissions_v1';
     let smsLastCreditBalance = null;
 
     function canSendChurchSms() {
@@ -5528,43 +5593,122 @@ document.getElementById('uploadBulkBtn').addEventListener('click', async () => {
       document.getElementById('smsCharacterCount').textContent = `${count} / 1500 characters`;
     }
 
-    function loadSmsLocalHistory() {
-      let rows = [];
-      try { rows = JSON.parse(localStorage.getItem(SMS_LOCAL_HISTORY_KEY) || '[]'); } catch (_) { rows = []; }
+    async function loadSmsLocalHistory() {
       const target = document.getElementById('smsLocalHistory');
       const count = document.getElementById('smsHistoryCount');
-      if (count) count.textContent = `${rows.length} campaign${rows.length === 1 ? '' : 's'}`;
       if (!target) return;
-      if (!rows.length) {
-        target.innerHTML = '<p class="muted">No SMS campaigns recorded on this browser yet.</p>';
+
+      if (!churchSupabase || !canSendChurchSms()) {
+        target.innerHTML = '<p class="muted">Approved church administrator access is required to view SMS history.</p>';
+        if (count) count.textContent = '— campaigns';
         return;
       }
 
-      target.innerHTML = rows.slice(0, 50).map((row, index) => {
-        const recipientRows = Array.isArray(row.recipientResults) ? row.recipientResults : [];
+      target.innerHTML = '<p class="muted">Loading shared SMS history…</p>';
+
+      const { data: rows, error } = await churchSupabase
+        .from('sms_campaigns')
+        .select(`
+          id, created_at, sender_id, message_text, audience,
+          total_recipients, submitted_count, rejected_count,
+          credits_used, credits_remaining, provider_campaign_ids,
+          personalised, sms_campaign_recipients(
+            member_name, phone, submission_status, status_detail,
+            provider_campaign_id
+          )
+        `)
+        .order('created_at', { ascending: false })
+        .limit(100);
+
+      if (error) {
+        console.error('Could not load SMS history:', error);
+        target.innerHTML = `<p class="muted">Could not load SMS history: ${escapeHtml(error.message)}. Check that the SMS database setup has been completed.</p>`;
+        if (count) count.textContent = 'Unavailable';
+        return;
+      }
+
+      if (count) count.textContent = `${rows.length} campaign${rows.length === 1 ? '' : 's'}`;
+
+      if (!rows.length) {
+        target.innerHTML = '<p class="muted">No SMS campaigns have been saved in the church database yet.</p>';
+        return;
+      }
+
+      target.innerHTML = rows.map(row => {
+        const recipientRows = Array.isArray(row.sms_campaign_recipients)
+          ? row.sms_campaign_recipients : [];
         const recipientTable = recipientRows.length
           ? `<div style="overflow-x:auto;"><table class="sms-history-recipients">
-              <thead><tr><th>Recipient</th><th>Phone number</th><th>Submission result</th><th>Campaign ID</th></tr></thead>
+              <thead><tr><th>Recipient</th><th>Phone number</th><th>Submission result</th><th>Provider campaign</th></tr></thead>
               <tbody>${recipientRows.map(item => `<tr>
-                <td>${escapeHtml(item.name || 'Member')}</td>
+                <td>${escapeHtml(item.member_name || 'Member')}</td>
                 <td>${escapeHtml(item.phone || '—')}</td>
-                <td><span class="sms-history-status ${item.status === 'Submitted' ? 'success' : item.status === 'Rejected' ? 'failed' : 'unknown'}">${escapeHtml(item.status || 'Status unavailable')}</span>${item.detail ? `<div class="muted">${escapeHtml(item.detail)}</div>` : ''}</td>
-                <td>${escapeHtml(item.campaignId || '—')}</td>
+                <td><span class="sms-history-status ${item.submission_status === 'Submitted' ? 'success' : item.submission_status === 'Rejected' || item.submission_status === 'Failed' ? 'failed' : 'unknown'}">${escapeHtml(item.submission_status || 'Unknown')}</span>
+                ${item.status_detail ? `<div class="muted">${escapeHtml(item.status_detail)}</div>` : ''}</td>
+                <td>${escapeHtml(item.provider_campaign_id || '—')}</td>
               </tr>`).join('')}</tbody></table></div>`
-          : '<p class="muted">Recipient-level details were not captured for this older campaign. The campaign totals below are still available.</p>';
+          : '<p class="muted">No recipient-level records were saved for this campaign.</p>';
+
         return `<article class="sms-history-campaign">
-          <strong>${escapeHtml(row.date || 'Date unavailable')}</strong>
-          <div style="margin-top:7px;">${escapeHtml(row.message || 'SMS message')}</div>
+          <strong>${escapeHtml(new Date(row.created_at).toLocaleString())}</strong>
+          <div style="margin-top:7px;">${escapeHtml(row.message_text || 'SMS message')}</div>
           <div class="sms-history-metrics">
-            <span class="sms-history-metric">Recipients: <strong>${Number(row.total || 0)}</strong></span>
-            <span class="sms-history-metric">Submitted: <strong>${Number(row.sent || 0)}</strong></span>
-            <span class="sms-history-metric">Rejected/failed: <strong>${Number(row.rejected || 0)}</strong></span>
-            <span class="sms-history-metric">Credits used: <strong>${Number(row.creditUsed || 0)}</strong></span>
+            <span class="sms-history-metric">Recipients: <strong>${Number(row.total_recipients || 0)}</strong></span>
+            <span class="sms-history-metric">Submitted: <strong>${Number(row.submitted_count || 0)}</strong></span>
+            <span class="sms-history-metric">Rejected/failed: <strong>${Number(row.rejected_count || 0)}</strong></span>
+            <span class="sms-history-metric">Credits used: <strong>${Number(row.credits_used || 0)}</strong></span>
+            <span class="sms-history-metric">Credits remaining: <strong>${row.credits_remaining ?? '—'}</strong></span>
           </div>
-          <p class="muted">Campaign ID: ${escapeHtml(row.campaignId || 'Not returned')}</p>
-          <details><summary>View recipient details (${recipientRows.length || 'not recorded'})</summary>${recipientTable}</details>
+          <p class="muted">Sender: ${escapeHtml(row.sender_id || '—')} · Audience: ${escapeHtml(row.audience || '—')} · Provider campaign: ${escapeHtml(row.provider_campaign_ids || 'Not returned')}</p>
+          <details><summary>View recipient details (${recipientRows.length})</summary>${recipientTable}</details>
         </article>`;
       }).join('');
+    }
+
+    async function saveSmsCampaignToDatabase({
+      message, sender, recipients, submitted, rejected, creditUsed,
+      creditBalance, campaignIds, recipientResults, personalised
+    }) {
+      const audience = document.getElementById('smsAudience')?.selectedOptions?.[0]?.textContent?.trim() || 'Selected members';
+      const { data: campaign, error: campaignError } = await churchSupabase
+        .from('sms_campaigns')
+        .insert({
+          sender_id: sender,
+          message_text: message,
+          audience,
+          total_recipients: recipients.length,
+          submitted_count: submitted,
+          rejected_count: rejected,
+          credits_used: creditUsed,
+          credits_remaining: creditBalance === null || creditBalance === undefined ? null : Number(creditBalance),
+          provider_campaign_ids: campaignIds.join(', ') || null,
+          personalised: Boolean(personalised)
+        })
+        .select('id')
+        .single();
+
+      if (campaignError) throw campaignError;
+
+      const recipientRows = recipientResults.map(item => ({
+        campaign_id: campaign.id,
+        member_name: item.name || 'Member',
+        phone: item.phone,
+        submission_status: item.status || 'Unknown',
+        status_detail: item.detail || null,
+        provider_campaign_id: item.campaignId || null
+      }));
+
+      if (recipientRows.length) {
+        const { error: recipientsError } = await churchSupabase
+          .from('sms_campaign_recipients')
+          .insert(recipientRows);
+        if (recipientsError) {
+          console.error('Campaign saved, but recipient details failed to save:', recipientsError);
+          throw new Error(`Campaign was saved, but recipient details could not be saved: ${recipientsError.message}`);
+        }
+      }
+
+      return campaign.id;
     }
 
     function openSmsHistory() {
@@ -5753,20 +5897,27 @@ document.getElementById('uploadBulkBtn').addEventListener('click', async () => {
 
         smsLastCreditBalance = latestCreditBalance;
 
-        const history = JSON.parse(localStorage.getItem(SMS_LOCAL_HISTORY_KEY) || '[]');
-        history.unshift({
-          date: new Date().toLocaleString(),
-          message: message.length > 180 ? `${message.slice(0, 177)}…` : message,
-          total: recipients.length,
-          sent: submitted,
-          rejected,
-          creditUsed,
-          campaignId: campaignIds.join(', ') || '',
-          personalised: isPersonalised,
-          recipientResults
-        });
-        localStorage.setItem(SMS_LOCAL_HISTORY_KEY, JSON.stringify(history.slice(0, 20)));
-        loadSmsLocalHistory();
+        let historySaved = false;
+        let historySaveWarning = '';
+        try {
+          await saveSmsCampaignToDatabase({
+            message,
+            sender,
+            recipients,
+            submitted,
+            rejected,
+            creditUsed,
+            creditBalance: latestCreditBalance,
+            campaignIds,
+            recipientResults,
+            personalised: isPersonalised
+          });
+          historySaved = true;
+          await loadSmsLocalHistory();
+        } catch (historyError) {
+          console.error('SMS was submitted, but database history could not be saved:', historyError);
+          historySaveWarning = ' IMPORTANT: SMS submission was accepted, but its history could not be saved to the database. Do not resend; contact the system administrator.';
+        }
         updateSmsRecipientPreview();
 
         status.className = submitted > 0 ? 'sms-status success' : 'sms-status error';
@@ -5780,7 +5931,7 @@ document.getElementById('uploadBulkBtn').addEventListener('click', async () => {
           `${isPersonalised ? 'Personalised SMS run' : 'SMS campaign'} completed. ` +
           `Submitted: ${submitted}. Failed/rejected: ${rejected}. ` +
           `Credits used: ${creditUsed}. Credits remaining: ${latestCreditBalance ?? 'not returned'}.` +
-          campaignSummary + failureSummary;
+          campaignSummary + failureSummary + historySaveWarning;
       } catch (error) {
         console.error('SMS submission failed:', error);
         status.className = 'sms-status error';
