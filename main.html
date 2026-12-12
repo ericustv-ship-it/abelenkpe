@@ -1359,6 +1359,49 @@ img, video, iframe, canvas {
   background: #eaf0fb;
 }
 
+
+
+/* Larger member profile photos for clearer identification */
+.profile-photo-preview,
+.member-avatar {
+  width: 84px;
+  height: 84px;
+  flex-basis: 84px;
+}
+.attendance-member-cell {
+  gap: 14px;
+  min-width: 230px;
+}
+.attendance-member-avatar {
+  width: 68px;
+  height: 68px;
+  flex-basis: 68px;
+  border-width: 3px;
+}
+.attendance-member-avatar-placeholder {
+  font-size: 1.35rem;
+}
+.member-preview-photo {
+  width: 112px;
+  height: 112px;
+  flex-basis: 112px;
+}
+.member-preview-heading {
+  gap: 16px;
+}
+@media (max-width: 600px) {
+  .attendance-member-avatar {
+    width: 58px;
+    height: 58px;
+    flex-basis: 58px;
+  }
+  .member-preview-photo {
+    width: 96px;
+    height: 96px;
+    flex-basis: 96px;
+  }
+}
+
 </style>
 </head>
 <body>
