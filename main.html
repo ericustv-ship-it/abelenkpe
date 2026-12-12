@@ -2704,8 +2704,9 @@ img, video, iframe, canvas {
 
    
 document.getElementById('switchAdminView').addEventListener('click', async () => {
-
-  // If already authenticated, return directly to the dashboard.
+  // During the current page visit, an already verified administrator may
+  // return to the dashboard. After refresh/reopening, INITIAL_SESSION signs
+  // out the previous session and requires a fresh password.
   if (isAdminLoggedIn && currentAdminProfile) {
     currentView = 'admin';
     await loadChurchData();
@@ -2713,12 +2714,10 @@ document.getElementById('switchAdminView').addEventListener('click', async () =>
     return;
   }
 
-  // Otherwise, show the administrator login page.
   currentView = 'admin';
   showAdminLoginOnly();
 
   const passwordInput = document.getElementById('adminPassword');
-
   if (passwordInput) {
     passwordInput.value = '';
     passwordInput.focus();
@@ -2738,21 +2737,36 @@ document.getElementById('switchAdminView').addEventListener('click', async () =>
         }
        
 if (event === 'INITIAL_SESSION') {
-  // Restore the administrator dashboard when the page is refreshed.
+  // Keep an active administrator signed in across a page refresh.
+  // If the persisted activity timestamp is older than 2 minutes, require login.
   setTimeout(async () => {
     try {
       const { data: sessionData } = await churchSupabase.auth.getSession();
       const user = sessionData?.session?.user;
 
       if (!user) {
+        isAdminLoggedIn = false;
+        currentAdminProfile = null;
+        currentView = 'member';
+        updateViewMode();
+        return;
+      }
+
+      const lastActivity = Number(localStorage.getItem(ADMIN_LAST_ACTIVITY_KEY) || 0);
+      const isExpired = !lastActivity || (Date.now() - lastActivity >= ADMIN_IDLE_TIMEOUT_MS);
+
+      if (isExpired) {
+        await churchSupabase.auth.signOut();
+        isAdminLoggedIn = false;
+        currentAdminProfile = null;
         currentView = 'member';
         updateViewMode();
         return;
       }
 
       const allowed = await verifyAdminSession(user);
-
       if (allowed) {
+        adminLastActivityAt = lastActivity;
         currentView = 'admin';
         await loadChurchData();
         updateViewMode();
@@ -2761,11 +2775,18 @@ if (event === 'INITIAL_SESSION') {
           await loadAdminApplications();
         }
       } else {
+        await churchSupabase.auth.signOut();
+        isAdminLoggedIn = false;
+        currentAdminProfile = null;
         currentView = 'member';
         updateViewMode();
       }
     } catch (err) {
       console.error('Could not restore administrator session:', err);
+      isAdminLoggedIn = false;
+      currentAdminProfile = null;
+      currentView = 'member';
+      updateViewMode();
     }
   }, 0);
 
@@ -2801,46 +2822,46 @@ if (event === 'SIGNED_IN') return;
     });
 
     // Automatically sign out an administrator after 2 minutes without activity.
-    // Member/public views are not affected.
+    // The timestamp is persisted so refreshing the page does not reset the idle period.
     const ADMIN_IDLE_TIMEOUT_MS = 2 * 60 * 1000;
-    let adminLastActivityAt = Date.now();
+    const ADMIN_LAST_ACTIVITY_KEY = 'abelenkpe_admin_last_activity';
+    let adminLastActivityAt = Number(localStorage.getItem(ADMIN_LAST_ACTIVITY_KEY) || 0);
     let adminAutoLogoutInProgress = false;
 
     function recordAdminActivity() {
+      if (!isAdminLoggedIn || !currentAdminProfile) return;
       adminLastActivityAt = Date.now();
+      localStorage.setItem(ADMIN_LAST_ACTIVITY_KEY, String(adminLastActivityAt));
     }
 
     async function enforceAdminIdleTimeout() {
       if (!isAdminLoggedIn || !currentAdminProfile || adminAutoLogoutInProgress) return;
 
-      if (Date.now() - adminLastActivityAt < ADMIN_IDLE_TIMEOUT_MS) return;
+      const lastActivity = Number(localStorage.getItem(ADMIN_LAST_ACTIVITY_KEY) || adminLastActivityAt || 0);
+      if (!lastActivity || Date.now() - lastActivity < ADMIN_IDLE_TIMEOUT_MS) return;
 
       adminAutoLogoutInProgress = true;
       try {
         const { error } = await churchSupabase.auth.signOut();
         if (error) {
           console.error('Automatic administrator logout failed:', error.message);
-          // Retry after the next activity/check rather than falsely showing a logged-out state.
-          adminLastActivityAt = Date.now();
           return;
         }
 
+        localStorage.removeItem(ADMIN_LAST_ACTIVITY_KEY);
         isAdminLoggedIn = false;
         currentAdminProfile = null;
         currentView = 'admin';
         await loadChurchData();
         updateViewMode();
-        alert('You have been logged out automatically because there was no activity for 2 minutes.');
+        alert('You have been logged out automatically because there was no activity for 2 minutes. Please log in again.');
       } catch (err) {
         console.error('Automatic administrator logout failed:', err);
-        adminLastActivityAt = Date.now();
       } finally {
         adminAutoLogoutInProgress = false;
       }
     }
 
-    // Count normal user interaction as activity. Throttle pointer movement to avoid
-    // continuously updating the timestamp while the mouse is moving.
     let lastPointerActivityAt = 0;
     ['click', 'keydown', 'touchstart', 'pointerdown', 'scroll'].forEach(eventName => {
       document.addEventListener(eventName, recordAdminActivity, { passive: true });
@@ -2853,19 +2874,22 @@ if (event === 'SIGNED_IN') return;
       }
     }, { passive: true });
 
-    // Start the idle clock afresh when an administrator signs in.
     if (churchSupabase) {
       churchSupabase.auth.onAuthStateChange((event) => {
-        if (event === 'SIGNED_IN') recordAdminActivity();
+        if (event === 'SIGNED_IN') {
+          adminLastActivityAt = Date.now();
+          localStorage.setItem(ADMIN_LAST_ACTIVITY_KEY, String(adminLastActivityAt));
+        }
+        if (event === 'SIGNED_OUT') {
+          localStorage.removeItem(ADMIN_LAST_ACTIVITY_KEY);
+        }
       });
     }
 
-    // A periodic check also catches time spent with the browser tab in the background.
     window.setInterval(enforceAdminIdleTimeout, 1000);
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden) enforceAdminIdleTimeout();
     });
-
 
     // Password recovery for existing administrators and administrator applicants.
     const forgotAdminPasswordBtn = document.getElementById('forgotAdminPasswordBtn');
