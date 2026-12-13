@@ -1439,6 +1439,7 @@ img, video, iframe, canvas {
       <button class="nav-btn" data-section="finance" data-role="admin" data-staff-roles="main,treasurer,pastor">Church Finance</button>
       <button class="nav-btn" data-section="sms-centre" data-role="admin" data-staff-roles="main,secretary,treasurer,pastor">SMS Centre</button>
       <button class="nav-btn" data-section="admin-management" data-role="admin" data-main-only="true">Administrator Management</button>
+       <button class="nav-btn" data-section="admin-login-history" data-role="admin" data-main-only="true">Login &amp; Logout History</button>
       <button class="nav-btn active" data-section="member-home" data-role="member">Member Home</button>
       <button class="nav-btn" data-section="member-self-register" data-role="member">Member Registration</button>
       <button class="nav-btn" data-section="member-search" data-role="member">Search Members</button>
@@ -1583,6 +1584,28 @@ img, video, iframe, canvas {
             <table>
               <thead><tr><th>Name</th><th>User ID</th><th>Level</th><th>Staff Role</th><th>Status</th><th>Actions</th></tr></thead>
               <tbody id="adminApplicationsTable"><tr><td colspan="6">Administrator list will appear here.</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="admin-login-history">
+        <div class="card">
+          <div class="toolbar">
+            <div>
+              <div class="section-title">Administrator Login &amp; Logout History</div>
+              <p class="muted">View recorded sign-ins and sign-outs for administrator accounts.</p>
+            </div>
+            <div class="btn-row">
+              <button class="btn btn-light" type="button" id="refreshAdminActivityBtn">Refresh History</button>
+              <button class="btn btn-primary" type="button" id="exportAdminActivityBtn">Export CSV</button>
+            </div>
+          </div>
+          <p id="adminActivityMessage" class="muted" style="margin:10px 0;" aria-live="polite">History will appear here.</p>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Administrator</th><th>Email</th><th>Assigned Role</th><th>Approval Status</th><th>Last Login</th><th>Last Logout</th><th>Logout Reason</th></tr></thead>
+              <tbody id="adminActivityTable"><tr><td colspan="7">No history loaded.</td></tr></tbody>
             </table>
           </div>
         </div>
@@ -2634,15 +2657,157 @@ img, video, iframe, canvas {
     const CHURCH_NAME = " SEVENTH-DAY ADVENTIST CHURCH- ABELENKPE";
     const CHURCH_LOGO = "sda logo.png";
 
+    // Store one current summary row per administrator. Each successful login
+    // updates last_login_at; each logout updates last_logout_at on that same row.
+    let cachedAdminActivityRows = [];
+
+    async function recordAdminAuditEvent(eventType, logoutReason = null) {
+      if (!churchSupabase || !isAdminLoggedIn || !currentAdminProfile) return;
+      try {
+        const { data: authData } = await churchSupabase.auth.getUser();
+        const user = authData?.user;
+        if (!user) return;
+
+        const now = new Date().toISOString();
+        const base = {
+          admin_user_id: user.id,
+          admin_name: currentAdminProfile.full_name || user.email || 'Administrator',
+          admin_email: user.email || '',
+          updated_at: now
+        };
+
+        let result;
+        if (eventType === 'login') {
+          result = await churchSupabase.from('admin_login_sessions').upsert({
+            ...base,
+            last_login_at: now
+          }, { onConflict: 'admin_user_id' });
+        } else {
+          result = await churchSupabase.from('admin_login_sessions')
+            .update({
+              ...base,
+              last_logout_at: now,
+              logout_reason: logoutReason
+            })
+            .eq('admin_user_id', user.id);
+        }
+        if (result.error) {
+          console.error('Could not update administrator login times:', result.error.message);
+          return false;
+        }
+        return true;
+      } catch (err) {
+        console.error('Could not update administrator login times:', err);
+        return false;
+      }
+    }
+
+    async function loadAdminActivityHistory() {
+      if (!canManageStaff()) {
+        alert('Only the Main Administrator can view administrator login history.');
+        return;
+      }
+      const tbody = document.getElementById('adminActivityTable');
+      const message = document.getElementById('adminActivityMessage');
+      tbody.innerHTML = '<tr><td colspan="7">Loading approved administrators...</td></tr>';
+      message.textContent = '';
+      try {
+        // Start with the approved administrator directory so administrators
+        // who have never signed in are still visible in this table.
+        // The browser cannot safely read auth.users directly. This RPC returns
+        // the email addresses for approved admin accounts after checking that
+        // the caller is the approved Main Administrator.
+        const [{ data: profiles, error: profilesError }, { data: sessions, error: sessionsError }] = await Promise.all([
+          churchSupabase.rpc('get_approved_admin_directory'),
+          churchSupabase.from('admin_login_sessions')
+            .select('admin_user_id, admin_name, admin_email, last_login_at, last_logout_at, logout_reason')
+        ]);
+        if (profilesError) throw profilesError;
+        if (sessionsError) throw sessionsError;
+
+        const sessionByAdminId = new Map((sessions || []).map(row => [String(row.admin_user_id), row]));
+        const approvedAdmins = (profiles || []).filter(profile =>
+          String(profile.approval_status || '').toLowerCase() === 'approved' || profile.admin_level === 'main'
+        );
+
+        cachedAdminActivityRows = approvedAdmins.map(profile => {
+          const session = sessionByAdminId.get(String(profile.id)) || {};
+          const staffRole = profile.staff_role || (profile.admin_level === 'main' ? 'main' : 'secretary');
+          return {
+            admin_user_id: profile.id,
+            admin_name: profile.full_name || session.admin_name || 'Unnamed administrator',
+            admin_email: profile.email || session.admin_email || 'Email unavailable',
+            staff_role: staffRole,
+            approval_status: profile.approval_status || (profile.admin_level === 'main' ? 'approved' : 'unknown'),
+            last_login_at: session.last_login_at || null,
+            last_logout_at: session.last_logout_at || null,
+            logout_reason: session.logout_reason || null
+          };
+        }).sort((a, b) => String(a.admin_name).localeCompare(String(b.admin_name)));
+
+        if (!cachedAdminActivityRows.length) {
+          tbody.innerHTML = '<tr><td colspan="7">No approved administrator accounts found.</td></tr>';
+          message.textContent = 'No approved administrator accounts found.';
+          return;
+        }
+        const escapeCell = value => String(value ?? '').replace(/[&<>"']/g, ch => ({
+          '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'
+        }[ch]));
+        const formatTime = value => value
+          ? new Date(value).toLocaleString('en-GB', {
+              timeZone: 'Africa/Accra',
+              dateStyle: 'medium',
+              timeStyle: 'short'
+            })
+          : 'Not logged in yet';
+        const reasonLabel = reason => reason === 'manual' ? 'Manual logout'
+          : reason === 'idle_timeout' ? '2-minute inactivity'
+          : reason === 'session_expired' ? 'Session expired'
+          : reason ? reason : '—';
+        const roleLabel = role => (STAFF_ROLE_LABELS && STAFF_ROLE_LABELS[role]) || role || '—';
+
+        tbody.innerHTML = cachedAdminActivityRows.map(row => `<tr>
+          <td>${escapeCell(row.admin_name)}</td>
+          <td>${escapeCell(row.admin_email)}</td>
+          <td>${escapeCell(roleLabel(row.staff_role))}</td>
+          <td><span class="pill present">${escapeCell(row.approval_status)}</span></td>
+          <td>${escapeCell(formatTime(row.last_login_at))}</td>
+          <td>${escapeCell(formatTime(row.last_logout_at))}</td>
+          <td>${escapeCell(reasonLabel(row.logout_reason))}</td>
+        </tr>`).join('');
+        message.textContent = `Showing ${cachedAdminActivityRows.length} approved administrator account(s). Each administrator appears once, including accounts that have not logged in yet. Login and logout times update on the same row.`;
+      } catch (err) {
+        console.error('Could not load administrator activity history:', err);
+        tbody.innerHTML = '<tr><td colspan="7">Could not load administrator records. Check that the Main Admin can read profiles and that the admin_login_sessions SQL setup has been run.</td></tr>';
+        message.textContent = 'Database error: ' + err.message;
+      }
+    }
+
+    document.getElementById('refreshAdminActivityBtn').addEventListener('click', loadAdminActivityHistory);
+    document.getElementById('exportAdminActivityBtn').addEventListener('click', () => {
+      if (!canManageStaff()) return alert('Only the Main Administrator can export this history.');
+      if (!cachedAdminActivityRows.length) return alert('There are no history records to export.');
+      const columns = ['admin_name', 'admin_email', 'staff_role', 'approval_status', 'last_login_at', 'last_logout_at', 'logout_reason'];
+      const csvCell = value => '"' + String(value ?? '').replace(/"/g, '""') + '"';
+      const csv = [columns.join(','), ...cachedAdminActivityRows.map(row => columns.map(key => csvCell(row[key])).join(','))].join('\r\n');
+      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = 'administrator-login-times.csv';
+      link.click();
+      URL.revokeObjectURL(url);
+    });
+
     function goToSection(sectionId) {
-      const protectedSections = ["dashboard", "member-registration", "baptismal-group", "attendance", "absentees", "absentee-history", "member-status", "records", "finance", "admin-management"];
+      const protectedSections = ["dashboard", "member-registration", "baptismal-group", "attendance", "absentees", "absentee-history", "member-status", "records", "finance", "admin-management", "admin-login-history"];
       if (protectedSections.includes(sectionId) && !isAdminLoggedIn) {
         currentView = 'admin';
         showAdminLoginOnly();
         return;
       }
-      if (sectionId === 'admin-management' && currentAdminProfile?.admin_level !== 'main') {
-        alert('Only the Main Administrator can manage administrator accounts.');
+      if (['admin-management', 'admin-login-history'].includes(sectionId) && !canManageStaff()) {
+        alert('Only the Main Administrator can access this section.');
         return;
       }
 
@@ -2657,6 +2822,7 @@ img, video, iframe, canvas {
       if (sectionId === 'absentee-history' && isAdminLoggedIn) loadAbsenteeHistory();
       if (sectionId === 'member-status' && isAdminLoggedIn) loadMemberStatusRecords();
       if (sectionId === 'baptismal-group' && isAdminLoggedIn) renderBaptismalGroup();
+      if (sectionId === 'admin-login-history' && isAdminLoggedIn) loadAdminActivityHistory();
 
       sidebar.classList.remove('show');
     }
@@ -2677,8 +2843,7 @@ img, video, iframe, canvas {
     function updateViewMode() {
       navButtons.forEach(btn => {
         const role = btn.dataset.role;
-        const mainOnlyBlocked = btn.dataset.mainOnly === 'true' &&
-          currentAdminProfile?.admin_level !== 'main';
+        const mainOnlyBlocked = btn.dataset.mainOnly === 'true' && !canManageStaff();
         btn.style.display = role === currentView && !mainOnlyBlocked ? 'block' : 'none';
       });
       updateSmsNavVisibility();
@@ -2771,7 +2936,7 @@ if (event === 'INITIAL_SESSION') {
         await loadChurchData();
         updateViewMode();
 
-        if (currentAdminProfile?.admin_level === 'main') {
+        if (canManageStaff()) {
           await loadAdminApplications();
         }
       } else {
@@ -2812,6 +2977,7 @@ if (event === 'SIGNED_IN') return;
     });
 
     adminLogoutBtn.addEventListener('click', async () => {
+      await recordAdminAuditEvent('logout', 'manual');
       const { error } = await churchSupabase.auth.signOut();
       if (error) return alert(error.message);
       isAdminLoggedIn = false;
@@ -2842,6 +3008,7 @@ if (event === 'SIGNED_IN') return;
 
       adminAutoLogoutInProgress = true;
       try {
+        await recordAdminAuditEvent('logout', 'idle_timeout');
         const { error } = await churchSupabase.auth.signOut();
         if (error) {
           console.error('Automatic administrator logout failed:', error.message);
@@ -3058,10 +3225,15 @@ if (event === 'SIGNED_IN') return;
           }
           return alert('This account does not have approved administrator access.');
         }
+        const loginRecorded = await recordAdminAuditEvent('login');
+        if (!loginRecorded) {
+          console.warn('Administrator login succeeded, but its login time was not saved. Check admin_login_sessions RLS policies.');
+        }
+        recordAdminActivity();
         currentView = 'admin';
         await loadChurchData();
         updateViewMode();
-        if (currentAdminProfile?.admin_level === 'main') await loadAdminApplications();
+        if (canManageStaff()) await loadAdminApplications();
       } catch (err) {
         alert('Could not verify administrator access: ' + err.message);
       }
